@@ -1,0 +1,294 @@
+*&---------------------------------------------------------------------*
+*& Report YAIH_TES002
+*&---------------------------------------------------------------------*
+REPORT yaih_tes002.
+
+*----------------------------------------------------------------------*
+* TABLES & TYPES
+*----------------------------------------------------------------------*
+TABLES: dd02l.
+
+TYPES: BEGIN OF ty_output,
+         source_table  TYPE tabname,    " The table you searched for
+         program_name  TYPE programm,   " The program using the table
+         tcode         TYPE tcode,      " Tcode for the program
+         tcode_text    TYPE ttext_stct, " Tcode Description
+         related_table TYPE tabname,    " Other tables used in same program
+       END OF ty_output.
+
+DATA: gt_output TYPE STANDARD TABLE OF ty_output,
+      gs_output TYPE ty_output.
+
+*----------------------------------------------------------------------*
+* CLASS DEFINITION (For Event Handling)
+*----------------------------------------------------------------------*
+CLASS lcl_event_handler DEFINITION.
+  PUBLIC SECTION.
+    METHODS:
+      on_link_click FOR EVENT link_click OF cl_salv_events_table
+        IMPORTING row column.
+ENDCLASS.
+
+*----------------------------------------------------------------------*
+* SELECTION SCREEN
+*----------------------------------------------------------------------*
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE TEXT-001.
+  SELECT-OPTIONS: s_tab FOR dd02l-tabname OBLIGATORY.
+  PARAMETERS: p_zonly AS CHECKBOX DEFAULT 'X'.
+  PARAMETERS: p_rt AS CHECKBOX DEFAULT 'X'.
+SELECTION-SCREEN END OF BLOCK b1.
+
+*----------------------------------------------------------------------*
+* CLASS IMPLEMENTATION
+*----------------------------------------------------------------------*
+CLASS lcl_event_handler IMPLEMENTATION.
+  METHOD on_link_click.
+    DATA: ls_out        LIKE LINE OF gt_output,
+          lt_source     TYPE TABLE OF string,
+          lv_line       TYPE i,
+          lt_includes   TYPE TABLE OF sobj_name,
+          lv_inc_name   TYPE sobj_name,
+          lv_target_obj TYPE string,
+          lv_found      TYPE abap_bool.
+
+    " Read the data of the clicked row
+    READ TABLE gt_output INTO ls_out INDEX row.
+    IF sy-subrc = 0.
+
+      CASE column.
+        WHEN 'PROGRAM_NAME'.
+          IF ls_out-program_name IS NOT INITIAL.
+
+            " 1. Get all includes for this program (e.g. _TOP, _F01, _F02)
+            CALL FUNCTION 'RS_GET_ALL_INCLUDES'
+              EXPORTING
+                program    = ls_out-program_name
+              TABLES
+                includetab = lt_includes
+              EXCEPTIONS
+                OTHERS     = 1.
+
+            " Add the main program itself to the list (in case it's not an include structure)
+            INSERT ls_out-program_name INTO lt_includes INDEX 1.
+
+            lv_found = abap_false.
+
+            " 2. Loop through Main Program AND all Includes to find the code
+            LOOP AT lt_includes INTO lv_inc_name.
+              CLEAR lt_source.
+              READ REPORT lv_inc_name INTO lt_source.
+
+              IF sy-subrc = 0.
+                " Look for the table name in this specific include/program
+                FIND FIRST OCCURRENCE OF ls_out-source_table
+                     IN TABLE lt_source
+                     IGNORING CASE
+                     MATCH LINE lv_line.
+
+                IF sy-subrc = 0.
+                  " Found it! Set this as the target and stop searching
+                  lv_target_obj = lv_inc_name.
+                  lv_found      = abap_true.
+                  EXIT.
+                ENDIF.
+              ENDIF.
+            ENDLOOP.
+
+            " Fallback: If logic failed to find exact string, open main program at top
+            IF lv_found = abap_false.
+              lv_target_obj = ls_out-program_name.
+              lv_line       = 1.
+            ENDIF.
+
+            " 3. Open the specific Include/Program and jump to that line
+            CALL FUNCTION 'RS_TOOL_ACCESS'
+              EXPORTING
+                operation   = 'SHOW'
+                object_name = lv_target_obj   " Opens specific include (e.g. ZPROG_F01)
+                object_type = 'PROG'
+                position    = lv_line
+              EXCEPTIONS
+                OTHERS      = 1.
+          ENDIF.
+      ENDCASE.
+
+    ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+
+*----------------------------------------------------------------------*
+* START-OF-SELECTION
+*----------------------------------------------------------------------*
+START-OF-SELECTION.
+  PERFORM f_get_data.
+
+*----------------------------------------------------------------------*
+* END-OF-SELECTION
+*----------------------------------------------------------------------*
+END-OF-SELECTION.
+  IF gt_output IS NOT INITIAL.
+    PERFORM f_display_alv.
+  ELSE.
+    MESSAGE 'No relationships found.' TYPE 'S' DISPLAY LIKE 'E'.
+  ENDIF.
+
+*&---------------------------------------------------------------------*
+*&      Form  F_GET_DATA
+*&---------------------------------------------------------------------*
+FORM f_get_data.
+  DATA: lt_prog_usage TYPE STANDARD TABLE OF d010tab,
+        lt_related    TYPE STANDARD TABLE OF d010tab,
+        lt_tcodes     TYPE STANDARD TABLE OF tstc,
+        lt_tcode_txt  TYPE STANDARD TABLE OF tstct.
+
+  " 1. Find all programs using the Source Tables
+  SELECT * FROM d010tab
+    INTO TABLE lt_prog_usage
+    WHERE tabname IN s_tab.
+
+  IF lt_prog_usage IS INITIAL. RETURN. ENDIF.
+
+  " Filter for Z programs
+  IF p_zonly = 'X'.
+    DELETE lt_prog_usage WHERE master(1) <> 'Z' AND master(1) <> 'Y'.
+  ENDIF.
+
+
+  IF lt_prog_usage IS INITIAL. RETURN. ENDIF.
+
+  " 2. Find TCodes
+  SELECT * FROM tstc
+    INTO TABLE lt_tcodes
+    FOR ALL ENTRIES IN lt_prog_usage
+    WHERE pgmna = lt_prog_usage-master.
+
+  SORT lt_tcodes BY pgmna.
+  " 3. Find ALL OTHER tables used by these programs (The "Related" logic)
+  IF lt_prog_usage IS NOT INITIAL.
+    SELECT * FROM d010tab
+      INTO TABLE lt_related
+      FOR ALL ENTRIES IN lt_prog_usage
+      WHERE master = lt_prog_usage-master.
+  ENDIF.
+
+  " 4. Get TCode Descriptions
+  IF lt_tcodes IS NOT INITIAL.
+    SELECT * FROM tstct
+      INTO TABLE lt_tcode_txt
+      FOR ALL ENTRIES IN lt_tcodes
+      WHERE tcode = lt_tcodes-tcode
+        AND sprsl = sy-langu.
+  ENDIF.
+
+  SORT lt_tcode_txt BY tcode.
+
+  " 5. Consolidate Data
+  DATA: ls_usage TYPE d010tab,
+        ls_tstc  TYPE tstc,
+        ls_tstct TYPE tstct.
+
+  LOOP AT lt_prog_usage INTO ls_usage.
+    CLEAR ls_tstc.
+    READ TABLE lt_tcodes INTO ls_tstc WITH KEY pgmna = ls_usage-master BINARY SEARCH.
+
+    CLEAR ls_tstct.
+    IF ls_tstc-tcode IS NOT INITIAL.
+      READ TABLE lt_tcode_txt INTO ls_tstct WITH KEY tcode = ls_tstc-tcode BINARY SEARCH.
+    ENDIF.
+    IF p_rt EQ 'X'.
+      READ TABLE lt_related WITH KEY master = ls_usage-master
+                                          tabname = ls_usage-tabname
+                                          TRANSPORTING NO FIELDS.
+      IF sy-subrc = 0.
+        " Found match! This program uses this Input Table.
+
+        " Now find other tables in the same program (Inner Loop)
+        LOOP AT lt_related INTO DATA(ls_inner_rel) WHERE master = ls_usage-master.
+          IF ls_inner_rel-tabname <> ls_usage-tabname.
+
+            gs_output-source_table  = ls_usage-tabname.
+            gs_output-program_name  = ls_usage-master.
+            gs_output-tcode         = ls_tstc-tcode.
+            gs_output-tcode_text    = ls_tstct-ttext.
+            gs_output-related_table = ls_inner_rel-tabname.
+            APPEND gs_output TO gt_output.
+
+          ENDIF.
+        ENDLOOP.
+
+        " Handle case where no other table exists
+        IF sy-subrc <> 0.
+          gs_output-source_table  = ls_usage-tabname.
+          gs_output-program_name  = ls_usage-master.
+          gs_output-tcode         = ls_tstc-tcode.
+          gs_output-tcode_text    = ls_tstct-ttext.
+          gs_output-related_table = space.
+          APPEND gs_output TO gt_output.
+        ENDIF.
+      ENDIF.
+
+    ELSE.
+      gs_output-source_table  = ls_usage-tabname.
+      gs_output-program_name  = ls_usage-master.
+      gs_output-tcode         = ls_tstc-tcode.
+      gs_output-tcode_text    = ls_tstct-ttext.
+      gs_output-related_table = space.
+      APPEND gs_output TO gt_output.
+    ENDIF.
+  ENDLOOP.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*&      Form  F_DISPLAY_ALV
+*&---------------------------------------------------------------------*
+FORM f_display_alv.
+
+  DATA: lo_alv       TYPE REF TO cl_salv_table,
+        lo_functions TYPE REF TO cl_salv_functions_list,
+        lo_columns   TYPE REF TO cl_salv_columns_table,
+        lo_column    TYPE REF TO cl_salv_column_table,
+        lx_msg       TYPE REF TO cx_salv_msg.
+
+  " Event Handling Variables
+  DATA: lo_events  TYPE REF TO cl_salv_events_table,
+        lo_handler TYPE REF TO lcl_event_handler.
+
+  TRY.
+      cl_salv_table=>factory(
+        IMPORTING
+          r_salv_table = lo_alv
+        CHANGING
+          t_table      = gt_output ).
+
+      " Enable Standard Buttons
+      lo_functions = lo_alv->get_functions( ).
+      lo_functions->set_all( abap_true ).
+
+      " Optimize Column Width
+      lo_columns = lo_alv->get_columns( ).
+      lo_columns->set_optimize( abap_true ).
+
+      " --- CONFIGURATION FOR PROGRAM NAME HOTSPOT ---
+      lo_column ?= lo_columns->get_column( 'PROGRAM_NAME' ).
+      lo_column->set_cell_type( if_salv_c_cell_type=>hotspot ).
+
+      " --- CONFIGURATION FOR COLUMN TEXTS ---
+      lo_column ?= lo_columns->get_column( 'SOURCE_TABLE' ).
+      lo_column->set_short_text( 'Source Tab' ).
+
+      lo_column ?= lo_columns->get_column( 'RELATED_TABLE' ).
+      lo_column->set_short_text( 'Used With' ).
+      lo_column->set_medium_text( 'Related Table' ).
+
+      " --- REGISTER EVENTS ---
+      lo_events = lo_alv->get_event( ).
+      CREATE OBJECT lo_handler.
+      SET HANDLER lo_handler->on_link_click FOR lo_events.
+
+      lo_alv->display( ).
+
+    CATCH cx_salv_msg INTO lx_msg.
+      MESSAGE lx_msg TYPE 'E'.
+  ENDTRY.
+
+ENDFORM.
